@@ -7075,6 +7075,177 @@ int main(void) {
     }
 }
 
+test "X11 restores above and fullscreen window state when showing a hidden window" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+enum { OP_UNMAP = 1, OP_MAP = 2, OP_PROP = 3, OP_DEL = 4, OP_MSG = 5, OP_WITHDRAW = 6 };
+enum { ROOT_MASK = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY };
+typedef struct {
+    int op;
+    uint32_t n, action;
+    xcb_atom_t a[4];
+} Rec;
+static Rec g_rec[16];
+static int g_rec_n;
+static int g_dummy;
+static xcb_connection_t *g_conn = (xcb_connection_t *)&g_dummy;
+
+static Rec *next_rec(int op) {
+    assert(g_rec_n < 16);
+    Rec *r = &g_rec[g_rec_n++];
+    r->op = op;
+    return r;
+}
+static void reset(void) { g_rec_n = 0; memset(g_rec, 0, sizeof(g_rec)); }
+
+xcb_void_cookie_t xcb_unmap_window(xcb_connection_t *, xcb_window_t w) {
+    assert(w == 7u);
+    (void)next_rec(OP_UNMAP);
+    return (xcb_void_cookie_t){ 1u };
+}
+xcb_void_cookie_t xcb_map_window(xcb_connection_t *, xcb_window_t w) {
+    assert(w == 7u);
+    (void)next_rec(OP_MAP);
+    return (xcb_void_cookie_t){ 1u };
+}
+xcb_void_cookie_t xcb_change_property(
+    xcb_connection_t *, uint8_t mode, xcb_window_t w, xcb_atom_t prop,
+    xcb_atom_t type, uint8_t fmt, uint32_t len, const void *data
+) {
+    assert(mode == XCB_PROP_MODE_REPLACE && w == 7u && prop == 10u);
+    assert(type == XCB_ATOM_ATOM && fmt == 32u && len > 0u && len <= 4u && data);
+    Rec *r = next_rec(OP_PROP);
+    r->n = len;
+    memcpy(r->a, data, len * sizeof(xcb_atom_t));
+    return (xcb_void_cookie_t){ 1u };
+}
+xcb_void_cookie_t xcb_delete_property(xcb_connection_t *, xcb_window_t w, xcb_atom_t prop) {
+    assert(w == 7u && prop == 10u);
+    (void)next_rec(OP_DEL);
+    return (xcb_void_cookie_t){ 1u };
+}
+xcb_void_cookie_t xcb_send_event(
+    xcb_connection_t *, uint8_t prop, xcb_window_t dst, uint32_t mask, const char *ev
+) {
+    assert(prop == 0u && dst == 1u && mask == ROOT_MASK && ev);
+    uint8_t rtype = (uint8_t)ev[0];
+    if (rtype == XCB_UNMAP_NOTIFY) {
+        xcb_unmap_notify_event_t un;
+        memcpy(&un, ev, sizeof(un));
+        assert(un.event == 1u && un.window == 7u && un.from_configure == 0u);
+        (void)next_rec(OP_WITHDRAW);
+    } else {
+        xcb_client_message_event_t cm;
+        memcpy(&cm, ev, sizeof(cm));
+        assert(cm.response_type == XCB_CLIENT_MESSAGE && cm.format == 32u);
+        assert(cm.window == 7u && cm.type == 10u && cm.data.data32[3] == 1u);
+        assert(cm.data.data32[2] == XCB_ATOM_NONE);
+        Rec *r = next_rec(OP_MSG);
+        r->action = cm.data.data32[0];
+        r->a[0] = cm.data.data32[1];
+    }
+    return (xcb_void_cookie_t){ 1u };
+}
+int xcb_flush(xcb_connection_t *) { return 1; }
+
+static void init_shell(LinuxShell *s, bool is_panel, bool is_overlay, bool no_key) {
+    memset(s, 0, sizeof(*s));
+    s->kind = UI_SURFACE_XCB;
+    s->xcb = g_conn;
+    s->xwin = 7u;
+    s->xroot = 1u;
+    s->net_state = 10u;
+    s->net_full = 11u;
+    s->net_above = 12u;
+    s->is_panel = is_panel;
+    s->is_overlay = is_overlay;
+    s->no_key = no_key;
+    pthread_mutex_init(&s->mu, NULL);
+    ui_shell_core_init(&s->core, true);
+}
+
+int main(void) {
+    // FloatingPanel: hide withdraws per ICCCM 4.1.4; show writes prop then maps then ADDs.
+    LinuxShell panel;
+    init_shell(&panel, true, false, false);
+    ui_shell_core_set_visible(&panel.core, false);
+    x11_set_visible(&panel);
+    assert(g_rec_n == 2 && g_rec[0].op == OP_UNMAP && g_rec[1].op == OP_WITHDRAW);
+    reset();
+    ui_shell_core_set_visible(&panel.core, true);
+    x11_set_visible(&panel);
+    assert(g_rec_n == 3 && g_rec[0].op == OP_PROP && g_rec[0].n == 1u);
+    assert(g_rec[0].a[0] == 12u && g_rec[1].op == OP_MAP);
+    assert(g_rec[2].op == OP_MSG && g_rec[2].action == 1u && g_rec[2].a[0] == 12u);
+
+    // Lowering a FloatingPanel to normal removes ABOVE on subsequent show.
+    assert(x11_set_window_level(&panel, UI_WINDOW_LEVEL_NORMAL) == 1u);
+    reset();
+    x11_set_visible(&panel);
+    assert(g_rec_n == 2 && g_rec[0].op == OP_DEL && g_rec[1].op == OP_MAP);
+
+    // Three atoms (ABOVE, STICKY, FULLSCREEN) send one ADD message per atom after map.
+    panel.net_sticky = 13u;
+    panel.fullscreen = true;
+    assert(x11_set_window_level(&panel, UI_WINDOW_LEVEL_FLOATING) == 1u);
+    reset();
+    x11_set_visible(&panel);
+    assert(g_rec_n == 5 && g_rec[0].op == OP_PROP && g_rec[0].n == 3u);
+    assert(g_rec[0].a[0] == 12u && g_rec[0].a[1] == 13u && g_rec[0].a[2] == 11u);
+    assert(g_rec[1].op == OP_MAP);
+    assert(g_rec[2].op == OP_MSG && g_rec[2].action == 1u && g_rec[2].a[0] == 12u);
+    assert(g_rec[3].op == OP_MSG && g_rec[3].action == 1u && g_rec[3].a[0] == 13u);
+    assert(g_rec[4].op == OP_MSG && g_rec[4].action == 1u && g_rec[4].a[0] == 11u);
+
+    // Standard fullscreen window restores FULLSCREEN, and stops once toggled off.
+    LinuxShell win;
+    init_shell(&win, false, false, false);
+    assert(x11_toggle_fullscreen(&win) == 1u && win.fullscreen);
+    reset();
+    x11_set_visible(&win);
+    assert(g_rec_n == 3 && g_rec[0].op == OP_PROP && g_rec[0].n == 1u);
+    assert(g_rec[0].a[0] == 11u && g_rec[1].op == OP_MAP);
+    assert(g_rec[2].op == OP_MSG && g_rec[2].action == 1u && g_rec[2].a[0] == 11u);
+    assert(x11_toggle_fullscreen(&win) == 1u && !win.fullscreen);
+    reset();
+    x11_set_visible(&win);
+    assert(g_rec_n == 2 && g_rec[0].op == OP_DEL && g_rec[1].op == OP_MAP);
+
+    // Missing _NET_WM_STATE atom still maps cleanly without writing a property or message.
+    win.fullscreen = true;
+    win.net_state = XCB_ATOM_NONE;
+    reset();
+    x11_set_visible(&win);
+    assert(g_rec_n == 1 && g_rec[0].op == OP_MAP);
+
+    // Override-redirect (no_key or is_overlay) skips root withdraw and ADD messages.
+    LinuxShell hud;
+    init_shell(&hud, true, true, false);
+    hud.net_sticky = 13u;
+    reset();
+    ui_shell_core_set_visible(&hud.core, false);
+    x11_set_visible(&hud);
+    assert(g_rec_n == 1 && g_rec[0].op == OP_UNMAP);
+    reset();
+    ui_shell_core_set_visible(&hud.core, true);
+    x11_set_visible(&hud);
+    assert(g_rec_n == 2 && g_rec[0].op == OP_PROP && g_rec[0].n == 2u);
+    assert(g_rec[0].a[0] == 12u && g_rec[0].a[1] == 13u && g_rec[1].op == OP_MAP);
+    pthread_mutex_destroy(&panel.mu);
+    pthread_mutex_destroy(&win.mu);
+    pthread_mutex_destroy(&hud.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "X11 clears hover on LeaveNotify except while dragging button 1 or during a grab" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let x11 = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?

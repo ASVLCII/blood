@@ -1159,6 +1159,46 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
     return true;
 }
 
+enum { X11_ABOVE_DEFAULT = 0u, X11_ABOVE_OFF = 1u, X11_ABOVE_ON = 2u };
+
+static void x11_send_net_wm_state(LinuxShell *s, uint32_t action, xcb_atom_t atom) {
+    xcb_client_message_event_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.response_type = XCB_CLIENT_MESSAGE;
+    cm.format = 32u;
+    cm.window = s->xwin;
+    cm.type = s->net_state;
+    cm.data.data32[0] = action;
+    cm.data.data32[1] = atom;
+    cm.data.data32[3] = 1u;
+    xcb_send_event(s->xcb, 0, s->xroot,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   (const char *)&cm);
+}
+
+static bool x11_want_above(const LinuxShell *s) {
+    if (s->x11_above_mode == X11_ABOVE_ON) return true;
+    if (s->x11_above_mode == X11_ABOVE_OFF) return false;
+    return s->no_key || s->is_overlay || s->is_panel;
+}
+
+static uint32_t x11_write_wm_state_prop(LinuxShell *s, xcb_atom_t states[3]) {
+    if (s->net_state == XCB_ATOM_NONE) return 0u;
+    uint32_t sn = 0u;
+    if (x11_want_above(s) && s->net_above != XCB_ATOM_NONE) states[sn++] = s->net_above;
+    if ((s->no_key || s->is_overlay || s->is_panel) && s->net_sticky != XCB_ATOM_NONE) {
+        states[sn++] = s->net_sticky;
+    }
+    if (s->fullscreen && s->net_full != XCB_ATOM_NONE) states[sn++] = s->net_full;
+    if (sn > 0u) {
+        xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
+                            s->net_state, XCB_ATOM_ATOM, 32u, sn, states);
+    } else {
+        xcb_delete_property(s->xcb, s->xwin, s->net_state);
+    }
+    return sn;
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1235,12 +1275,9 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
                 xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, wm_type, XCB_ATOM_ATOM, 32, 1, &kind_atom);
             }
         }
-        xcb_atom_t states[2] = { s->net_above, intern(s->xcb, "_NET_WM_STATE_STICKY") };
-        uint32_t sn = 0;
-        for (uint32_t i = 0; i < 2; i++) if (states[i] != XCB_ATOM_NONE) states[sn++] = states[i];
-        if (s->net_state != XCB_ATOM_NONE && sn > 0) {
-            xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, s->net_state, XCB_ATOM_ATOM, 32, sn, states);
-        }
+        s->net_sticky = intern(s->xcb, "_NET_WM_STATE_STICKY");
+        xcb_atom_t states[3];
+        (void)x11_write_wm_state_prop(s, states);
     }
     x11_set_identity(s);
     if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
@@ -1652,6 +1689,8 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     memset(s->x11_cursors, 0, sizeof(s->x11_cursors));
     s->x11_cursor_font = (xcb_font_t)XCB_NONE;
     s->x11_cursor_font_failed = false;
+    s->net_sticky = XCB_ATOM_NONE;
+    s->x11_above_mode = X11_ABOVE_DEFAULT;
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
 
@@ -1663,25 +1702,40 @@ UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
 }
 
 UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
-    if (!ui_shell_core_is_visible(&s->core)) xcb_unmap_window(s->xcb, s->xwin);
-    else xcb_map_window(s->xcb, s->xwin);
+    if (!s || !s->xcb || !s->xwin) return;
+    bool managed = !(s->no_key || s->is_overlay);
+    if (!ui_shell_core_is_visible(&s->core)) {
+        xcb_unmap_window(s->xcb, s->xwin);
+        // ICCCM 4.1.4: withdraw via synthetic UnmapNotify so an already-iconified window leaves
+        // IconicState instead of treating UnmapWindow as a no-op.
+        if (managed && s->xroot != XCB_WINDOW_NONE) {
+            union { xcb_unmap_notify_event_t un; char raw[32]; } ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.un.response_type = XCB_UNMAP_NOTIFY;
+            ev.un.event = s->xroot;
+            ev.un.window = s->xwin;
+            xcb_send_event(s->xcb, 0, s->xroot,
+                           XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                           ev.raw);
+        }
+    } else {
+        xcb_atom_t states[3];
+        uint32_t sn = x11_write_wm_state_prop(s, states);
+        xcb_map_window(s->xcb, s->xwin);
+        // Rapid hide/show can race the WM clearing _NET_WM_STATE on UnmapNotify; follow the map
+        // with one idempotent _NET_WM_STATE_ADD (1) message per atom for managed windows.
+        if (managed) {
+            for (uint32_t i = 0u; i < sn; i++) x11_send_net_wm_state(s, 1u, states[i]);
+        }
+    }
     xcb_flush(s->xcb);
 }
 
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
     if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_above == XCB_ATOM_NONE) return 0u;
-    xcb_client_message_event_t cm;
-    memset(&cm, 0, sizeof(cm));
-    cm.response_type = XCB_CLIENT_MESSAGE;
-    cm.format = 32;
-    cm.window = s->xwin;
-    cm.type = s->net_state;
-    cm.data.data32[0] = level >= UI_WINDOW_LEVEL_FLOATING ? 1u : 0u;
-    cm.data.data32[1] = s->net_above;
-    cm.data.data32[3] = 1u;
-    xcb_send_event(s->xcb, 0, s->xroot,
-                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                   (const char *)&cm);
+    bool above = level >= UI_WINDOW_LEVEL_FLOATING;
+    s->x11_above_mode = above ? X11_ABOVE_ON : X11_ABOVE_OFF;
+    x11_send_net_wm_state(s, above ? 1u : 0u, s->net_above);
     xcb_flush(s->xcb);
     return 1u;
 }
