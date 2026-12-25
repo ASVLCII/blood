@@ -340,7 +340,7 @@ priv fn sn_node_with_ix(d: blood.Def, deps: blood.Sigs, mut types: blood.Types, 
 }
 
 priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Types, mut ix: TypeInterner, mut generics: Vec<blood.SigGeneric>, mut values: Vec<blood.SigValue>, mut wants: Vec<blood.SlotPath>) -> blood.SigNode fails { blood.Rejected, blood.Unsupported } {
-    match d.kind {
+    let node = match d.kind {
         blood.DefKind.Fn { func } => {
             let intrinsic = func.intrinsic.clone()
             if intrinsic is Option.Some(value) && blood.intrinsics.host_caps_of(value) != 0u32 { fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: func.body.id.to_u32() }, code: blood.Code.InvalidIntrinsicSignature, args: [blood.DiagArg.Word { text: value.clone() }] }] } }
@@ -480,6 +480,9 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
         blood.DefKind.Bundle { items } => sn_bundle(d, deps, items)?
         blood.DefKind.Unsupported { .. } => fail sig_gap(blood.Construct.DefKind)
     }
+    // Validate @export const after type resolution so unresolved types report first.
+    sn_export_const_check(d)?
+    node
 }
 
 /// The non-refined base node beneath a refined type's `base`, walking stacked non-generic
