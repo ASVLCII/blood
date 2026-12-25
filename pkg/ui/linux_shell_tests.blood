@@ -8034,6 +8034,133 @@ int main(void) {
     }
 }
 
+test "Linux sharp translucent quads avoid overlap and gap seams across fractional splits" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdlib.h>
+#include "pkg/ui/linux/wgpu_linux.c"
+
+static QuadInst sharp_q(float x, float y, float w, float h, float a) {
+    QuadInst q = { 0 };
+    q.rect = (blood_f32x4){ x, y, w, h };
+    q.fill = (blood_f16x4){ (_Float16)a, (_Float16)a, (_Float16)a, (_Float16)a };
+    return q;
+}
+
+static void render_read(UiGpu *g, const QuadInst *qs, uint32_t qn,
+                        const ClipRect *cs, uint32_t cn, uint8_t *px, size_t n) {
+    assert(ui_gpu_render(g, qs, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, cs, cn, 0.0f) > 0);
+    assert(ui_gpu_read_pixels(g, px, (uint64_t)n) == (uint64_t)n);
+}
+
+static void check_row(const uint8_t *px, uint32_t pw, uint32_t y, uint8_t want) {
+    for (uint32_t x = 0; x < pw; x++) assert(px[((size_t)y * pw + x) * 4u + 2u] == want);
+}
+
+static void check_col(const uint8_t *px, uint32_t pw, uint32_t ph, uint32_t x, uint8_t want) {
+    for (uint32_t y = 0; y < ph; y++) assert(px[((size_t)y * pw + x) * 4u + 2u] == want);
+}
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, 41, 16, 1.0f);
+    assert(g);
+    uint8_t px1[41 * 16 * 4];
+    QuadInst ref = sharp_q(0, 0, 41, 16, 0.5f);
+    render_read(g, &ref, 1, NULL, 0, px1, sizeof(px1));
+    uint8_t want = px1[(8u * 41u + 1u) * 4u + 2u];
+    assert(want > 100u && want < 240u);
+
+    QuadInst hs[2] = { sharp_q(0, 0, 20.5f, 16, 0.5f), sharp_q(20.5f, 0, 20.5f, 16, 0.5f) };
+    render_read(g, hs, 2, NULL, 0, px1, sizeof(px1));
+    check_row(px1, 41, 8, want);
+
+    QuadInst vs[2] = { sharp_q(0, 0, 41, 8.5f, 0.5f), sharp_q(0, 8.5f, 41, 7.5f, 0.5f) };
+    render_read(g, vs, 2, NULL, 0, px1, sizeof(px1));
+    check_col(px1, 41, 16, 10, want);
+
+    QuadInst div = sharp_q(10.5f, 0, 1.0f, 16, 1.0f);
+    render_read(g, &div, 1, NULL, 0, px1, sizeof(px1));
+    uint32_t lit = 0, punched = 0;
+    for (uint32_t x = 0; x < 41u; x++) lit += px1[(8u * 41u + x) * 4u + 2u] > 200u;
+    assert(lit == 1u);
+
+    QuadInst zw = sharp_q(10.5f, 0, 0.0f, 16, 1.0f);
+    render_read(g, &zw, 1, NULL, 0, px1, sizeof(px1));
+    for (uint32_t x = 0; x < 41u; x++) assert(px1[(8u * 41u + x) * 4u + 2u] < 100u);
+
+    QuadInst vib[2] = { sharp_q(0, 0, 41, 16, 1.0f), sharp_q(10.5f, 0, 1.0f, 16, 0.0f) };
+    vib[1].kind = 1u;
+    render_read(g, vib, 2, NULL, 0, px1, sizeof(px1));
+    for (uint32_t x = 0; x < 41u; x++) punched += px1[(8u * 41u + x) * 4u + 3u] == 0u;
+    assert(punched == 1u);
+
+    // 2x scale quarter-point split (20.25 * 2 = 40.5) lands directly on a pixel center.
+    ui_gpu_resize(g, 41, 16, 2.0f);
+    uint8_t px2[82 * 32 * 4];
+    QuadInst q2[2] = { sharp_q(0, 0, 20.25f, 16, 0.5f), sharp_q(20.25f, 0, 20.75f, 16, 0.5f) };
+    render_read(g, q2, 2, NULL, 0, px2, sizeof(px2));
+    check_row(px2, 82, 16, want);
+
+    // Fractional scales including odd 81x17 @ 1.5 (px != vp * scale on both axes).
+    const struct { uint32_t w, h; float sc; uint32_t max_x; } cases[] = {
+        { 80, 16, 1.25f, 59 }, { 80, 16, 1.50f, 59 }, { 80, 16, 1.75f, 59 },
+        { 80, 16, 2.50f, 59 }, { 81, 17, 1.50f, 80 },
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        uint32_t w = cases[ci].w, h = cases[ci].h;
+        ui_gpu_resize(g, w, h, cases[ci].sc);
+        uint64_t dims = ui_gpu_read_pixels(g, NULL, 0);
+        uint32_t pw = (uint32_t)(dims >> 32), ph = (uint32_t)(dims & 0xFFFFFFFFu);
+        size_t nb = (size_t)pw * ph * 4u;
+        uint8_t *px = malloc(nb);
+        assert(px);
+        QuadInst full = sharp_q(0, 0, (float)w, (float)h, 0.5f);
+        render_read(g, &full, 1, NULL, 0, px, nb);
+        assert(px[((ph / 2u) * pw + 1u) * 4u + 2u] == want);
+        assert(px[((ph / 2u) * pw + (pw - 1u)) * 4u + 2u] == want);
+        assert(px[((ph - 1u) * pw + (pw / 2u)) * 4u + 2u] == want);
+        for (uint32_t x = 1; x <= cases[ci].max_x; x++) {
+            float xf = (float)x, wf = (float)w, hf = (float)h;
+            QuadInst ab[2] = { sharp_q(0, 0, xf, hf, 0.5f), sharp_q(xf, 0, wf - xf, hf, 0.5f) };
+            render_read(g, ab, 2, NULL, 0, px, nb);
+            check_row(px, pw, ph / 2u, want);
+            QuadInst q1 = sharp_q(xf - 1.0f, 0, wf - xf + 1.0f, hf, 0.5f);
+            QuadInst ic[2] = { full, q1 };
+            ic[0].clip = (blood_f32x4){ 0, 0, xf, hf };
+            ic[1].clip = (blood_f32x4){ xf, 0, wf - xf, hf };
+            render_read(g, ic, 2, NULL, 0, px, nb);
+            check_row(px, pw, ph / 2u, want);
+            ClipRect crs[2] = { { .rect = ic[0].clip }, { .rect = ic[1].clip } };
+            QuadInst rc[2] = { full, q1 };
+            rc[0].flags = 32u;
+            rc[1].flags = 32u | (1u << 16u);
+            render_read(g, rc, 2, crs, 2, px, nb);
+            check_row(px, pw, ph / 2u, want);
+        }
+        if (h == 17u) {
+            for (uint32_t y = 1; y < h; y++) {
+                float yf = (float)y;
+                QuadInst vb[2] = {
+                    sharp_q(0, 0, (float)w, yf, 0.5f),
+                    sharp_q(0, yf, (float)w, (float)h - yf, 0.5f),
+                };
+                render_read(g, vb, 2, NULL, 0, px, nb);
+                check_col(px, pw, ph, pw / 2u, want);
+            }
+        }
+        free(px);
+    }
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
 test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits and push_point carries them with modifiers" {
     assert ui.engine.BUTTON_SHIFT == 16u32 && ui.engine.BUTTON_MASK == 0x00030000u32
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
