@@ -221,6 +221,12 @@ typedef struct LinuxShell {
     bool              x11_xkb_shifted_caps_only;
     uint8_t           x11_xkb_ev;
     uint8_t           x11_xkb_core_dev;
+    uint8_t           x11_xkb_raw_mods;
+    uint8_t           x11_xkb_group;
+    uint32_t          x11_last_mods;
+    uint32_t          x11_last_key_time;
+    uint8_t           x11_last_key_detail;
+    uint8_t           x11_last_key_type;
     xcb_atom_t        xkb_rules_names;
     xcb_keysym_t     *x11_syms;
     uint8_t           x11_min_kc;
