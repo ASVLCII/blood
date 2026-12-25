@@ -16,35 +16,315 @@ priv const DRAFT_VERSION_NAMES: [str; 3] = [
     "BLOOD_VERSION_PATCH",
 ]
 
-/// The identity of one signature line: `kind name`, or the whole line for an `impl`.
-pub fn sig_line_key(line: str) -> str {
+/// Leading horizontal whitespace step (`' '` or `'\t'`).
+priv fn diff_skip_ws(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < s.len && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+    i
+}
+
+/// Strips a leading keyword token (`word` followed by ASCII horizontal whitespace) from `s`.
+priv fn diff_strip_word_prefix(s: str, word: str) -> Option<str> {
+    if !s.starts_with(word) || s.len <= word.len { return .None }
+    let sep: u8 = s.byte(word.len)
+    if sep != ' ' && sep != '\t' { return .None }
+    let rest: u64 = diff_skip_ws(s, word.len + 1u64)
+    .Some(s[rest..s.len].clone())
+}
+
+/// Whether `c` is an ASCII identifier byte (`[A-Za-z0-9_]`).
+priv fn diff_is_ident_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Whether the argument text inside `@repr(...)` names a C/transparent ABI layout (`C` or
+/// `transparent` as whole identifier tokens), where `priv` fields remain layout-visible.
+priv fn diff_repr_is_layout_visible(args: str) -> bool {
     let i: u64 = 0u64
+    let n: u64 = args.len
+    while i < n {
+        while i < n && !diff_is_ident_byte(args.byte(i)) { i += 1u64 }
+        let wstart: u64 = i
+        while i < n && diff_is_ident_byte(args.byte(i)) { i += 1u64 }
+        if i > wstart {
+            let tok: str = args[wstart..i].clone()
+            if tok == "C" || tok == "transparent" { return true }
+        }
+    }
+    false
+}
+
+/// Skips any leading `@attr` / `@attr(...)` prefixes on `line`, returning `(next_idx, layout_repr)`.
+priv fn diff_skip_leading_attrs(line: str) -> (u64, bool) {
+    let i: u64 = diff_skip_ws(line, 0u64)
     let n: u64 = line.len
+    let layout_repr: bool = false
+    while i < n && line.byte(i) == '@' {
+        let astart: u64 = i + 1u64
+        i = astart
+        while i < n && (diff_is_ident_byte(line.byte(i)) || line.byte(i) == '.') { i += 1u64 }
+        let aname: str = line[astart..i].clone()
+        if i < n && line.byte(i) == '(' {
+            let arg_start: u64 = i + 1u64
+            let depth: u64 = 1u64
+            i += 1u64
+            let in_str: bool = false
+            let esc: bool = false
+            while i < n && depth > 0u64 {
+                let c: u8 = line.byte(i)
+                if in_str {
+                    if esc { esc = false }
+                    else if c == '\\' { esc = true }
+                    else if c == '"' { in_str = false }
+                } else if c == '"' {
+                    in_str = true
+                } else if c == '(' {
+                    depth += 1u64
+                } else if c == ')' {
+                    depth -= 1u64
+                }
+                i += 1u64
+            }
+            if aname == "repr" {
+                if depth != 0u64 || (i > arg_start && diff_repr_is_layout_visible(line[arg_start..i - 1u64].clone())) {
+                    layout_repr = true
+                }
+            }
+        }
+        i = diff_skip_ws(line, i)
+    }
+    (i, layout_repr)
+}
+
+/// Parsed signature-line header shared by [[sig_line_key]] and [[diff_normalize_item]].
+priv struct DiffHeader {
+    canon_prefix: str,
+    kind: str,
+    kstart: u64,
+    after_kind: u64,
+    layout_repr: bool,
+}
+
+priv fn diff_parse_header(line: str) -> DiffHeader {
+    let (after_attrs, layout_repr): (u64, bool) = diff_skip_leading_attrs(line)
+    let attr_prefix: str = std.text.trim(line[0u64..after_attrs].clone())
+    let i: u64 = after_attrs
+    let n: u64 = line.len
+    let kept_mods: str = ""
     let stripped: bool = true
     while stripped {
         stripped = false
-        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+        i = diff_skip_ws(line, i)
         let wstart: u64 = i
         while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1u64 }
         let word: str = line[wstart..i].clone()
         for mod in DIFF_MODIFIERS {
             if word == mod {
                 stripped = true
+                if word != "pub" {
+                    if kept_mods.len > 0u64 { kept_mods.push(" ") }
+                    kept_mods.push(word)
+                }
                 break
             }
         }
         if !stripped { i = wstart }
     }
-    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    i = diff_skip_ws(line, i)
     let kstart: u64 = i
     while i < n {
         let c: u8 = line.byte(i)
         if c == ' ' || c == '\t' || c == '<' || c == '(' || c == '{' { break }
         i += 1u64
     }
-    let kind: str = line[kstart..i].clone()
-    if kind == "impl" { return "impl ${line}" }
-    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    let canon_prefix: str = ""
+    if attr_prefix.len > 0u64 {
+        canon_prefix.push(attr_prefix)
+        canon_prefix.push(" ")
+    }
+    if kept_mods.len > 0u64 {
+        canon_prefix.push(kept_mods)
+        canon_prefix.push(" ")
+    }
+    DiffHeader {
+        canon_prefix,
+        kind: line[kstart..i].clone(),
+        kstart,
+        after_kind: i,
+        layout_repr,
+    }
+}
+
+/// Shared delimiter and literal depth tracker for struct signature scanning.
+@derive(Copy)
+priv struct DiffScan {
+    paren: u64 = 0u64,
+    bracket: u64 = 0u64,
+    angle: u64 = 0u64,
+    brace: u64 = 0u64,
+    in_str: bool = false,
+    in_chr: bool = false,
+    esc: bool = false,
+    prev: u8 = 0u8,
+}
+
+priv fn diff_scan_at_top(st: DiffScan) -> bool {
+    !st.in_str && !st.in_chr && st.paren == 0u64 && st.bracket == 0u64 && st.angle == 0u64 && st.brace == 0u64
+}
+
+/// Advances `st` by one byte `c`. Returns `false` only on an unmatched closing `}`.
+priv fn diff_scan_step(mut st: DiffScan, c: u8) -> bool {
+    if st.in_str {
+        if st.esc { st.esc = false }
+        else if c == '\\' { st.esc = true }
+        else if c == '"' { st.in_str = false }
+    } else if st.in_chr {
+        if st.esc { st.esc = false }
+        else if c == '\\' { st.esc = true }
+        else if c == '\'' { st.in_chr = false }
+    } else if c == '"' {
+        st.in_str = true
+    } else if c == '\'' {
+        st.in_chr = true
+    } else if c == '(' {
+        st.paren += 1u64
+    } else if c == ')' {
+        if st.paren > 0u64 { st.paren -= 1u64 }
+    } else if c == '[' {
+        st.bracket += 1u64
+    } else if c == ']' {
+        if st.bracket > 0u64 { st.bracket -= 1u64 }
+    } else if c == '<' {
+        st.angle += 1u64
+    } else if c == '>' {
+        if st.angle > 0u64 && st.prev != '-' && st.prev != '=' { st.angle -= 1u64 }
+    } else if c == '{' {
+        st.brace += 1u64
+    } else if c == '}' {
+        if st.brace == 0u64 { return false }
+        st.brace -= 1u64
+    }
+    st.prev = c
+    true
+}
+
+/// Finds the outer `{ ... }` body span of a `struct` signature line starting from `scan_from`.
+/// Returns `.Some((open_brace, close_brace))` only when braces balance cleanly at the end of `line`.
+priv fn diff_find_struct_body(line: str, scan_from: u64) -> Option<(u64, u64)> {
+    let st: DiffScan = DiffScan {}
+    let open_brace: Option<u64> = .None
+    let close_brace: Option<u64> = .None
+    let n: u64 = line.len
+    for i in scan_from..n {
+        let c: u8 = line.byte(i)
+        if open_brace is .None && diff_scan_at_top(st) && c == '{' {
+            open_brace = .Some(i)
+        }
+        if !diff_scan_step(mut st, c) { return .None }
+        if !st.in_str && !st.in_chr && c == '}' && st.brace == 0u64 && open_brace is .Some(_) && close_brace is .None {
+            close_brace = .Some(i)
+        }
+    }
+    if st.in_str || st.in_chr || st.brace != 0u64 { return .None }
+    let Option.Some(ob) = open_brace else { return .None }
+    let Option.Some(cb) = close_brace else { return .None }
+    let tail: u64 = diff_skip_ws(line, cb + 1u64)
+    if tail < n && line.byte(tail) == ';' { tail = diff_skip_ws(line, tail + 1u64) }
+    if tail != n { return .None }
+    .Some((ob, cb))
+}
+
+/// Splits a struct body's inner text into top-level comma-separated field strings.
+priv fn diff_split_struct_fields(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let st: DiffScan = DiffScan {}
+    let start: u64 = 0u64
+    let n: u64 = body.len
+    for i in 0u64..n {
+        let c: u8 = body.byte(i)
+        if c == ',' && diff_scan_at_top(st) {
+            let item: str = std.text.trim(body[start..i].clone())
+            if item.len > 0u64 { out.push(item) }
+            start = i + 1u64
+            st.prev = c
+            continue
+        }
+        let _ = diff_scan_step(mut st, c)
+    }
+    let last: str = std.text.trim(body[start..n].clone())
+    if last.len > 0u64 { out.push(last) }
+    out
+}
+
+priv fn diff_join_fields(fields: [str], has_priv: bool) -> str {
+    if fields.len == 0u64 {
+        return if has_priv { "{ .. }" } else { "{}" }
+    }
+    let out: str = "{ "
+    for idx in 0u64..fields.len {
+        if idx > 0u64 { out.push(", ") }
+        out.push(fields[idx])
+    }
+    if has_priv { out.push(", ..") }
+    out.push(" }")
+    out
+}
+
+/// One normalized signature line paired with its rendered form for `api-diff.txt`.
+priv struct DiffItem {
+    canon: str,
+    display: str,
+}
+
+/// Normalizes a trimmed signature line for `diff_signatures` comparison and display:
+/// - Strips redundant leading `pub` visibility modifiers (bare and `pub` are equivalent in Blood)
+///   for comparison while keeping `linear`/`shareable`/`extern` and preserving raw display lines
+///   for non-struct items.
+/// - For non-`@repr(C)` / non-`@repr(transparent)` `struct` items with `{ ... }` bodies, omits
+///   `priv` fields behind a single trailing `..` sentinel (preserving 0-vs->=1 `priv` struct
+///   constructibility changes while silencing `priv`-only churn) and normalizes bare-vs-`pub`
+///   public fields for comparison.
+priv fn diff_normalize_item(line: str) -> DiffItem {
+    let hdr: DiffHeader = diff_parse_header(line)
+    if hdr.kind == "struct" {
+        if diff_find_struct_body(line, hdr.after_kind) is .Some((ob, cb)) {
+            let fields: Vec<str> = diff_split_struct_fields(line[ob + 1u64..cb].clone())
+            let canon_fields: Vec<str> = []
+            let disp_fields: Vec<str> = []
+            let has_priv: bool = false
+            for f in fields {
+                if !hdr.layout_repr && diff_strip_word_prefix(f, "priv") is .Some(_) {
+                    has_priv = true
+                    continue
+                }
+                disp_fields.push(f.clone())
+                let cf: str = match diff_strip_word_prefix(f, "pub") {
+                    .Some(rest) => rest,
+                    .None => f.clone(),
+                }
+                canon_fields.push(cf)
+            }
+            let canon_hdr: str = "${hdr.canon_prefix}${std.text.trim(line[hdr.kstart..ob].clone())}"
+            let canon_line: str = "${canon_hdr} ${diff_join_fields(canon_fields.view_of(), has_priv)}"
+            let disp_line: str = if has_priv {
+                let raw_hdr: str = std.text.trim(line[0u64..ob].clone())
+                "${raw_hdr} ${diff_join_fields(disp_fields.view_of(), true)}"
+            } else {
+                line.clone()
+            }
+            return DiffItem { canon: canon_line, display: disp_line }
+        }
+    }
+    let canon_line: str = "${hdr.canon_prefix}${line[hdr.kstart..line.len].clone()}"
+    DiffItem { canon: canon_line, display: line.clone() }
+}
+
+/// The identity of one signature line: `kind name`, or the whole line for an `impl`.
+pub fn sig_line_key(line: str) -> str {
+    let hdr: DiffHeader = diff_parse_header(line)
+    if hdr.kind == "impl" { return "impl ${line}" }
+    let i: u64 = diff_skip_ws(line, hdr.after_kind)
+    let n: u64 = line.len
     let nstart: u64 = i
     while i < n {
         let c: u8 = line.byte(i)
@@ -54,38 +334,46 @@ pub fn sig_line_key(line: str) -> str {
         i += 1u64
     }
     let name: str = line[nstart..i].clone()
-    if name.len > 0u64 { "${kind} ${name}" } else { line.clone() }
+    if name.len > 0u64 { "${hdr.kind} ${name}" } else { line.clone() }
 }
 
 /// Groups non-blank, non-comment signature lines from `texts` by [[sig_line_key]].
-priv fn diff_group(texts: [str]) -> Map<str, Vec<str>> {
-    let groups: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+priv fn diff_group(texts: [str]) -> Map<str, Vec<DiffItem>> {
+    let groups: Map<str, Vec<DiffItem>> = Map.new<str, Vec<DiffItem>>()
     for text in texts {
         let lines: Vec<str> = std.text.lines(text)
         for raw in lines {
             let line: str = std.text.trim(raw)
             if line.len == 0u64 || line.starts_with("#") { continue }
             let key: str = sig_line_key(line)
+            let item: DiffItem = diff_normalize_item(line)
             match groups.index_of_str_opt(key.clone()) {
                 .Some(_) => {
-                    let bucket: Vec<str> = match groups.get_cloned(key.clone()) {
+                    let bucket: Vec<DiffItem> = match groups.get_cloned(key.clone()) {
                         .Some(v) => v,
                         .None => [],
                     }
-                    bucket.push(line.clone())
+                    bucket.push(item)
                     groups.insert(key.clone(), bucket)
                 },
-                .None => groups.insert(key.clone(), [line.clone()]),
+                .None => groups.insert(key.clone(), [item]),
             }
         }
     }
     groups
 }
 
+priv fn diff_cmp_item(a: DiffItem, b: DiffItem) -> std.Ordering {
+    match std.text.cmp(a.canon, b.canon) {
+        .Equal => std.text.cmp(a.display, b.display),
+        ord => ord,
+    }
+}
+
 /// A rendered `api-diff` between the baseline and candidate signature texts.
 pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
-    let old_groups: Map<str, Vec<str>> = diff_group(old_texts)
-    let new_groups: Map<str, Vec<str>> = diff_group(new_texts)
+    let old_groups: Map<str, Vec<DiffItem>> = diff_group(old_texts)
+    let new_groups: Map<str, Vec<DiffItem>> = diff_group(new_texts)
     let keys: Vec<str> = []
     for (k, _) in old_groups.entries() { keys.push(k.clone()) }
     for (k, _) in new_groups.entries() { keys.push(k.clone()) }
@@ -96,38 +384,38 @@ pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
     let prev: str = ""
     for key in keys {
         if key == prev { continue }
-        let old_lines: Vec<str> = match old_groups.get_cloned(key.clone()) {
+        let old_lines: Vec<DiffItem> = match old_groups.get_cloned(key.clone()) {
             .Some(v) => v,
             .None => [],
         }
-        let new_lines: Vec<str> = match new_groups.get_cloned(key.clone()) {
+        let new_lines: Vec<DiffItem> = match new_groups.get_cloned(key.clone()) {
             .Some(v) => v,
             .None => [],
         }
-        old_lines.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
-        new_lines.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+        old_lines.sort_by(diff_cmp_item)
+        new_lines.sort_by(diff_cmp_item)
         let old_key: bool = old_lines.len() > 0u64
         let new_key: bool = new_lines.len() > 0u64
         if old_key && !new_key {
-            for line in old_lines { removed.push(line.clone()) }
+            for item in old_lines { removed.push(item.display.clone()) }
         } else if !old_key && new_key {
-            for line in new_lines { added.push(line.clone()) }
+            for item in new_lines { added.push(item.display.clone()) }
         } else if old_key && new_key {
             if old_lines.len() == 1u64 && new_lines.len() == 1u64 {
-                if old_lines[0u64] != new_lines[0u64] {
-                    changed.push((old_lines[0u64].clone(), new_lines[0u64].clone()))
+                if old_lines[0u64].canon != new_lines[0u64].canon {
+                    changed.push((old_lines[0u64].display.clone(), new_lines[0u64].display.clone()))
                 }
             } else {
                 let oi: u64 = 0u64
                 let ni: u64 = 0u64
                 while oi < old_lines.len() && ni < new_lines.len() {
-                    match std.text.cmp(old_lines[oi], new_lines[ni]) {
+                    match std.text.cmp(old_lines[oi].canon, new_lines[ni].canon) {
                         .Less => {
-                            removed.push(old_lines[oi].clone())
+                            removed.push(old_lines[oi].display.clone())
                             oi += 1u64
                         },
                         .Greater => {
-                            added.push(new_lines[ni].clone())
+                            added.push(new_lines[ni].display.clone())
                             ni += 1u64
                         },
                         .Equal => {
@@ -137,11 +425,11 @@ pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
                     }
                 }
                 while oi < old_lines.len() {
-                    removed.push(old_lines[oi].clone())
+                    removed.push(old_lines[oi].display.clone())
                     oi += 1u64
                 }
                 while ni < new_lines.len() {
-                    added.push(new_lines[ni].clone())
+                    added.push(new_lines[ni].display.clone())
                     ni += 1u64
                 }
             }

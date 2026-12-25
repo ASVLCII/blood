@@ -1118,3 +1118,46 @@ test "release-diff --draft: rejects symlinked, oversized, and non-UTF-8 version.
         assert std.sys.Stdio.Capture.stderr_text()?.contains("not valid UTF-8")
     }
 }
+test "diff_signatures omits priv struct field churn while preserving 0-vs-opaque transitions" {
+    // Changing, adding, or removing priv fields on an already-opaque pub struct is silent.
+    let old_opaque: str = "pub struct bsqlite.Query { priv db: Ptr, priv stmt: Ptr }\n"
+    let new_opaque: str = "pub struct bsqlite.Query { priv db: Ptr, priv stmt: u64, priv cache: Map<str, (u32, u32)> }\n"
+    assert diff_signatures([old_opaque], [new_opaque]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
+
+    // Mixed pub + priv struct: priv churn is silent; public field change renders compactly without priv fields.
+    let old_mixed: str = "pub struct http.H2Conn { pub stream_id: u32, priv frame_buf: Vec<u8>, priv pending: Map<u32, str> }\n"
+    let new_mixed_priv: str = "pub struct http.H2Conn { pub stream_id: u32, priv frame_buf: Bytes, priv extra: bool }\n"
+    assert diff_signatures([old_mixed.clone()], [new_mixed_priv]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
+
+    let new_mixed_pub: str = "pub struct http.H2Conn { pub stream_id: u64, priv frame_buf: Bytes }\n"
+    assert diff_signatures([old_mixed], [new_mixed_pub]) == "# api-diff: 0 removed, 1 changed, 0 added\n\n## Changed (1)\n- pub struct http.H2Conn { pub stream_id: u32, .. }\n+ pub struct http.H2Conn { pub stream_id: u64, .. }\n"
+
+    // Transitioning 0 priv -> >=1 priv breaks external struct-literal construction and must report.
+    let old_open: str = "pub struct std.sys.Poller { pub fd: i32 }\n"
+    let new_closed: str = "pub struct std.sys.Poller { pub fd: i32, priv token: u64 }\n"
+    assert diff_signatures([old_open], [new_closed]) == "# api-diff: 0 removed, 1 changed, 0 added\n\n## Changed (1)\n- pub struct std.sys.Poller { pub fd: i32 }\n+ pub struct std.sys.Poller { pub fd: i32, .. }\n"
+}
+
+test "diff_signatures treats bare and pub visibility identically without breaking identifier boundaries or repr(C)" {
+    // Bare vs pub at top level and on struct fields (including nested generic/fn/string commas).
+    let old_bare: str = "fn std.foo(x: u32) -> bool\nstruct pkg.Row { id: u64, cb: fn(a: u32, b: u32) -> bool, label: str = \"a, b\", priv inner: u8 }\n"
+    let new_pub: str = "pub fn std.foo(x: u32) -> bool\npub struct pkg.Row { pub id: u64, pub cb: fn(a: u32, b: u32) -> bool, pub label: str = \"a, b\", priv changed: u64 }\n"
+    assert diff_signatures([old_bare], [new_pub]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
+
+    // Fields whose names start with `priv` or `pub` (e.g. `private_key`, `public_key`) are public fields, not keywords.
+    let old_keys: str = "pub struct tls.Keys { private_key: [u8; 32], public_key: [u8; 32] }\n"
+    let new_keys: str = "pub struct tls.Keys { private_key: [u8; 64], public_key: [u8; 32] }\n"
+    assert diff_signatures([old_keys], [new_keys]) == "# api-diff: 0 removed, 1 changed, 0 added\n\n## Changed (1)\n- pub struct tls.Keys { private_key: [u8; 32], public_key: [u8; 32] }\n+ pub struct tls.Keys { private_key: [u8; 64], public_key: [u8; 32] }\n"
+
+    // Layout-visible @repr(C) and @repr(transparent) structs keep priv fields visible.
+    let old_repr: str = "@repr(C) pub struct abi.Hdr { pub tag: u32, priv pad: u32 }\n@repr(transparent) pub struct abi.Handle { priv raw: u64 }\n"
+    let new_repr: str = "@repr(C) pub struct abi.Hdr { pub tag: u32, priv pad: u64 }\n@repr(transparent) pub struct abi.Handle { priv raw: u32 }\n"
+    let repr_diff: str = diff_signatures([old_repr], [new_repr])
+    assert repr_diff == "# api-diff: 0 removed, 2 changed, 0 added\n\n## Changed (2)\n- @repr(transparent) pub struct abi.Handle { priv raw: u64 }\n+ @repr(transparent) pub struct abi.Handle { priv raw: u32 }\n- @repr(C) pub struct abi.Hdr { pub tag: u32, priv pad: u32 }\n+ @repr(C) pub struct abi.Hdr { pub tag: u32, priv pad: u64 }\n"
+
+    // Non-pub modifier changes (e.g. struct -> linear struct) still report.
+    let old_mod: str = "pub struct os.Fd { pub raw: i32 }\n"
+    let new_mod: str = "pub linear struct os.Fd { pub raw: i32 }\n"
+    assert diff_signatures([old_mod], [new_mod]) == "# api-diff: 0 removed, 1 changed, 0 added\n\n## Changed (1)\n- pub struct os.Fd { pub raw: i32 }\n+ pub linear struct os.Fd { pub raw: i32 }\n"
+}
+
